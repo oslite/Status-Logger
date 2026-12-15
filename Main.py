@@ -411,7 +411,7 @@ def BuildIdentify():
                 "design_id":               0,
             },
             "presence": {
-                "status":     "online",
+                "status":     "idle" if SelfAfk else "online",
                 "since":      SelfAfkSince,
                 "activities": [],
                 "afk":        SelfAfk,
@@ -438,7 +438,7 @@ def SetAfk(Ws, Afk):
         Ws.send(json.dumps({
             "op": 3,
             "d": {
-                "status":     "online",
+                "status":     "idle" if Afk else "online",
                 "since":      SelfAfkSince,
                 "activities": [],
                 "afk":        Afk,
@@ -743,5 +743,6 @@ def Main():
 
 if __name__ == "__main__":
     Main()
+
 
 
