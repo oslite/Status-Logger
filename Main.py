@@ -70,7 +70,8 @@ WsApp         = None
 Backoff       = 5
 HeartbeatStop = None
 MobileMode    = False
-SelfStatus    = "online"
+SelfAfk       = True
+SelfAfkSince  = int(time.time() * 1000)
 
 
 def ClearScreen():
@@ -410,10 +411,10 @@ def BuildIdentify():
                 "design_id":               0,
             },
             "presence": {
-                "status":     SelfStatus,
-                "since":      int(time.time() * 1000) if SelfStatus == "idle" else 0,
+                "status":     "online",
+                "since":      SelfAfkSince,
                 "activities": [],
-                "afk":        SelfStatus == "idle",
+                "afk":        SelfAfk,
             },
             "compress":     False,
             "client_state": {
@@ -429,17 +430,18 @@ def BuildIdentify():
     })
 
 
-def PushPresence(Ws, Status):
-    global SelfStatus
-    SelfStatus = Status
+def SetAfk(Ws, Afk):
+    global SelfAfk, SelfAfkSince
+    SelfAfk      = Afk
+    SelfAfkSince = int(time.time() * 1000) if Afk else 0
     try:
         Ws.send(json.dumps({
             "op": 3,
             "d": {
-                "status":     Status,
-                "since":      int(time.time() * 1000) if Status == "idle" else 0,
+                "status":     "online",
+                "since":      SelfAfkSince,
                 "activities": [],
-                "afk":        Status == "idle",
+                "afk":        Afk,
             },
         }))
     except Exception:
@@ -447,34 +449,31 @@ def PushPresence(Ws, Status):
 
 
 def PresenceSimulator():
-    global SelfStatus
-    time.sleep(10)
+    global SelfAfk, SelfAfkSince
     while True:
-        OnlineDuration = random.uniform(15 * 60, 45 * 60)
-        time.sleep(OnlineDuration)
+        if not MobileMode and WsApp and WsApp.sock and WsApp.sock.connected:
+            SetAfk(WsApp, True)
+            Log("[*]  Self -> AFK", Tag="[*]", Status="idle")
 
-        if WsApp and WsApp.sock and WsApp.sock.connected:
-            PushPresence(WsApp, "idle")
-            Log("[*]  Self → Idle", Tag="[*]", Status="idle")
+        AfkDuration = random.uniform(20 * 60, 60 * 60)
+        time.sleep(AfkDuration)
 
-        IdleDuration = random.uniform(5 * 60, 20 * 60)
-        time.sleep(IdleDuration)
+        if not MobileMode and WsApp and WsApp.sock and WsApp.sock.connected:
+            SetAfk(WsApp, False)
+            Log("[*]  Self -> Active", Tag="[*]", Status="online")
 
-        if WsApp and WsApp.sock and WsApp.sock.connected:
-            PushPresence(WsApp, "online")
-            Log("[*]  Self → Online", Tag="[*]", Status="online")
+        ActiveDuration = random.uniform(5 * 60, 15 * 60)
+        time.sleep(ActiveDuration)
 
 
 def MobileSimulator():
-    global MobileMode, SelfStatus
-    time.sleep(30)
+    global MobileMode, SelfAfk, SelfAfkSince
+    time.sleep(random.uniform(60 * 60, 120 * 60))
     while True:
-        Wait = random.uniform(60 * 60, 120 * 60)
-        time.sleep(Wait)
-
-        MobileMode = True
-        SelfStatus = "online"
-        Log("[*]  Self → Mobile", Tag="[*]", Status="online")
+        SelfAfk      = False
+        SelfAfkSince = 0
+        MobileMode   = True
+        Log("[*]  Self -> Mobile", Tag="[*]", Status="online")
         if WsApp:
             try:
                 WsApp.close()
@@ -485,13 +484,15 @@ def MobileSimulator():
         time.sleep(Duration)
 
         MobileMode = False
-        SelfStatus = "online"
-        Log("[*]  Self → Desktop", Tag="[*]", Status="online")
+        Log("[*]  Self -> Desktop", Tag="[*]", Status="online")
         if WsApp:
             try:
                 WsApp.close()
             except Exception:
                 pass
+
+        Wait = random.uniform(60 * 60, 120 * 60)
+        time.sleep(Wait)
 
 
 def OnMessage(Ws, Raw):
@@ -742,4 +743,5 @@ def Main():
 
 if __name__ == "__main__":
     Main()
+
 
