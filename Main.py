@@ -1,3 +1,11 @@
+#!/usr/bin/env python3
+# ─────────────────────────────────────────────
+#  Discord Status Logger  —  with Webhook Logs
+#  Context : Windows / Linux / macOS · Python 3.8+
+#  Arch    : WebSocket (Discord GW v10) + urllib webhook push
+#  Deps    : websocket-client
+# ─────────────────────────────────────────────
+
 import json
 import os
 import sys
@@ -12,393 +20,474 @@ from datetime import datetime, timezone
 import websocket
 
 
-AnsiEnabled = False
+# ── ANSI ────────────────────────────────────────────────────────────────────
+
+ansiok = False
 
 
-def EnableAnsi():
-    global AnsiEnabled
+def enableansi():
+    global ansiok
     if sys.platform != "win32":
-        AnsiEnabled = True
+        ansiok = True
         return
     try:
         import ctypes, ctypes.wintypes as wt
-        Kernel = ctypes.windll.kernel32
-        for Hid in (-11, -12):
-            Handle = Kernel.GetStdHandle(Hid)
-            if not Handle or Handle == wt.HANDLE(-1).value:
+        kernel = ctypes.windll.kernel32
+        for hid in (-11, -12):
+            h = kernel.GetStdHandle(hid)
+            if not h or h == wt.HANDLE(-1).value:
                 continue
-            Mode = wt.DWORD()
-            if not Kernel.GetConsoleMode(Handle, ctypes.byref(Mode)):
+            mode = wt.DWORD()
+            if not kernel.GetConsoleMode(h, ctypes.byref(mode)):
                 continue
-            if Kernel.SetConsoleMode(Handle, Mode.value | 0x0001 | 0x0004):
-                AnsiEnabled = True
+            if kernel.SetConsoleMode(h, mode.value | 0x0001 | 0x0004):
+                ansiok = True
                 return
     except Exception:
         pass
     if sys.stdout.isatty():
-        AnsiEnabled = True
+        ansiok = True
 
 
-EnableAnsi()
+enableansi()
 
 
-def Esc(Value):    return Value if AnsiEnabled else ""
-def Grey():        return Esc("\033[38;2;128;132;142m")
-def Green():       return Esc("\033[38;2;35;165;90m")
-def Yellow():      return Esc("\033[38;2;240;178;50m")
-def Red():         return Esc("\033[38;2;242;63;67m")
-def Reset():       return Esc("\033[0m")
+def _c(s):    return s if ansiok else ""
+def grey():   return _c("\033[38;2;128;132;142m")
+def green():  return _c("\033[38;2;35;165;90m")
+def yellow(): return _c("\033[38;2;240;178;50m")
+def red():    return _c("\033[38;2;242;63;67m")
+def reset():  return _c("\033[0m")
 
+
+# ── CONFIG ───────────────────────────────────────────────────────────────────
 
 GATEWAY = "wss://gateway.discord.gg/?v=10&encoding=json"
 LOGDIR  = "logs"
 
-StatusColor    = {"online": Green, "idle": Yellow, "dnd": Red, "offline": Grey}
-StatusLabel    = {"online": "Online", "idle": "Idle", "dnd": "DND", "offline": "Offline"}
-PlatformLabel  = {"desktop": "Desktop", "mobile": "Phone", "web": "Web", "console": "Console", "vr": "VR"}
-PlatformOrder  = ("desktop", "mobile", "web", "console", "vr")
-StatusPriority = {"dnd": 3, "online": 2, "idle": 1, "offline": 0}
-EmbedColor     = {"online": 0x23A55A, "idle": 0xF0B232, "dnd": 0xF23F43, "offline": 0x80848E}
+STATUS_COLOR   = {"online": green, "idle": yellow, "dnd": red, "offline": grey}
+STATUS_LABEL   = {"online": "Online", "idle": "Idle", "dnd": "DND", "offline": "Offline"}
+STATUS_EMOJI   = {"online": "🟢", "idle": "🌙", "dnd": "🔴", "offline": "⚫"}
+PLATFORM_LABEL = {"desktop": "Desktop", "mobile": "Phone", "web": "Web",
+                  "console": "Console", "vr": "VR"}
+PLATFORM_ORDER = ("desktop", "mobile", "web", "console", "vr")
+STATUS_PRIO    = {"dnd": 3, "online": 2, "idle": 1, "offline": 0}
 
-Token         = ""
-Targets       = {}
-LastSeen      = {}
-WebhookUrl    = ""
-WsApp         = None
-Backoff       = 5
-HeartbeatStop = None
-MobileMode    = False
-SelfAfk       = True
-SelfAfkSince  = int(time.time() * 1000)
+EMBED_COLOR = {"online": 0x23A55A, "idle": 0xF0B232, "dnd": 0xF23F43, "offline": 0x80848E}
+
+KEEPALIVE_INTERVAL = 600   # seconds
+
+token       = ""
+targets     = {}      # uid -> display name
+lastseen    = {}      # uid -> {"status": str|None, "clientstatus": dict, "profile": dict}
+                      # status=None means "not yet seen this session"
+webhook_url = ""
+wsapp       = None
+_backoff    = 5
+_hb_stop    = None    # threading.Event — signals current heartbeat thread to exit
 
 
-def ClearScreen():
+# ── UTILS ────────────────────────────────────────────────────────────────────
+
+def clear():
     os.system("cls" if sys.platform == "win32" else "clear")
 
 
-def BlurToken(Raw):
-    if len(Raw) <= 8:
-        return "*" * len(Raw)
-    return Raw[:4] + "*" * (len(Raw) - 8) + Raw[-4:]
+def blurtoken(t):
+    if len(t) <= 8:
+        return "*" * len(t)
+    return t[:4] + "*" * (len(t) - 8) + t[-4:]
 
 
-def Timestamp():
+def nowts():
     return datetime.now().strftime("%H:%M")
 
 
-def SafePrint(Colored, Plain=""):
+def safeprint(colored, plain=""):
     try:
-        print(Colored)
+        print(colored)
     except Exception:
         try:
-            print(Plain or Colored)
+            print(plain or colored)
         except Exception:
             pass
 
 
-def Log(Message, Tag=None, Status=None):
-    Ts = Timestamp()
-    if Tag:
-        ColorFn = StatusColor.get(Status, Grey)
-        Inner   = Tag[1:-1]
-        Rest    = Message[len(Tag):]
-        Line    = f"{Grey()}[{Reset()}{ColorFn()}{Inner}{Reset()}{Grey()}]{Reset()}{Grey()}{Rest}{Reset()}"
-        SafePrint(f"{Grey()}[{Ts}]{Reset()} {Line}", f"[{Ts}] {Message}")
+def log(msg, tag=None, status=None):
+    ts = nowts()
+    if tag:
+        fn    = STATUS_COLOR.get(status, grey)
+        inner = tag[1:-1]
+        rest  = msg[len(tag):]
+        col   = f"{grey()}[{reset()}{fn()}{inner}{reset()}{grey()}]{reset()}{grey()}{rest}{reset()}"
+        safeprint(f"{grey()}[{ts}]{reset()} {col}", f"[{ts}] {msg}")
     else:
-        SafePrint(f"{Grey()}[{Ts}] {Message}{Reset()}", f"[{Ts}] {Message}")
+        safeprint(f"{grey()}[{ts}] {msg}{reset()}", f"[{ts}] {msg}")
 
 
-def FriendlyField(Key):
-    return {"globalname": "Name", "username": "Username", "bio": "Bio", "pronouns": "Pronouns"}.get(Key, Key.capitalize())
+# ── WEBHOOK ──────────────────────────────────────────────────────────────────
 
-
-def SendWebhook(Payload, Retries=3):
-    if not WebhookUrl:
+def _send_webhook(payload: dict, retries: int = 3):
+    """Fire-and-forget webhook POST on a daemon thread. Handles 429 retry_after."""
+    if not webhook_url:
         return
 
-    def Worker():
-        Body = json.dumps(Payload).encode("utf-8")
-        for Attempt in range(1, Retries + 1):
+    def _do():
+        body = json.dumps(payload).encode("utf-8")
+        for attempt in range(1, retries + 1):
             try:
-                Req = urllib.request.Request(
-                    WebhookUrl,
-                    data=Body,
-                    headers={"Content-Type": "application/json", "User-Agent": "DiscordStatusLogger/1.0"},
+                req = urllib.request.Request(
+                    webhook_url,
+                    data=body,
+                    headers={"Content-Type": "application/json",
+                             "User-Agent":    "DiscordStatusLogger/1.0"},
                     method="POST",
                 )
-                with urllib.request.urlopen(Req, timeout=10) as Resp:
-                    Code = Resp.getcode()
-                    if Code in (200, 204):
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    code = resp.getcode()
+                    if code in (200, 204):
                         return
-                    if Code == 429:
-                        Wait = json.loads(Resp.read()).get("retry_after", 2)
-                        time.sleep(Wait)
+                    if code == 429:
+                        wait = json.loads(resp.read()).get("retry_after", 2)
+                        time.sleep(wait)
                     else:
-                        Log(f"[!]  Webhook HTTP {Code}", Tag="[!]", Status="offline")
+                        log(f"[!]  Webhook HTTP {code}", tag="[!]", status="offline")
                         return
-            except urllib.error.HTTPError as Err:
-                if Err.code == 429:
+            except urllib.error.HTTPError as e:
+                if e.code == 429:
                     try:
-                        Wait = json.loads(Err.read()).get("retry_after", 2)
+                        wait = json.loads(e.read()).get("retry_after", 2)
                     except Exception:
-                        Wait = 2
-                    time.sleep(Wait)
+                        wait = 2
+                    time.sleep(wait)
                 else:
-                    Log(f"[!]  Webhook error {Err.code}: {Err.reason}", Tag="[!]", Status="offline")
+                    log(f"[!]  Webhook error {e.code}: {e.reason}", tag="[!]", status="offline")
                     return
-            except Exception as Exc:
-                if Attempt < Retries:
+            except Exception as exc:
+                if attempt < retries:
                     time.sleep(2)
                 else:
-                    Log(f"[!]  Webhook failed after {Retries} attempts: {Exc}", Tag="[!]", Status="offline")
+                    log(f"[!]  Webhook failed after {retries} attempts: {exc}",
+                        tag="[!]", status="offline")
 
-    threading.Thread(target=Worker, daemon=True).start()
+    threading.Thread(target=_do, daemon=True).start()
 
 
-def FormatDeviceBreakdown(ClientStatus):
-    Lines = []
-    for Platform in PlatformOrder:
-        if Platform not in ClientStatus:
+def _fmt_cs_breakdown(cs: dict) -> str:
+    """
+    Render per-device status lines, e.g.:
+        🖥️ Desktop — Online
+        📱 Phone   — Idle
+    Returns "—" when cs is empty (fully offline).
+    """
+    PLATFORM_ICON = {
+        "desktop": "🖥️", "mobile": "📱", "web": "🌐",
+        "console": "🎮", "vr":     "🥽",
+    }
+    lines = []
+    for p in PLATFORM_ORDER:
+        if p not in cs:
             continue
-        Label  = PlatformLabel.get(Platform, Platform.capitalize())
-        SLabel = StatusLabel.get(ClientStatus[Platform], ClientStatus[Platform].capitalize())
-        Lines.append(f"{Label} — {SLabel}")
-    return "\n".join(Lines) if Lines else "—"
+        icon  = PLATFORM_ICON.get(p, "•")
+        label = PLATFORM_LABEL.get(p, p.capitalize())
+        slabel = STATUS_LABEL.get(cs[p], cs[p].capitalize())
+        lines.append(f"{icon} {label} — {slabel}")
+    return "\n".join(lines) if lines else "—"
 
 
-def FormatPlatformDiff(OldCs, NewCs):
-    Parts = []
-    AllPlatforms = set(OldCs) | set(NewCs)
-    for Platform in PlatformOrder:
-        if Platform not in AllPlatforms:
+def _fmt_platform_diff(oldcs: dict, newcs: dict) -> str:
+    """
+    One-line summary of what changed in client_status, e.g.:
+        +📱 Phone  |  🖥️ Desktop: Online → Idle
+    Returns "" when nothing changed (shouldn't be called then, but safe).
+    """
+    PLATFORM_ICON = {
+        "desktop": "🖥️", "mobile": "📱", "web": "🌐",
+        "console": "🎮", "vr":     "🥽",
+    }
+    parts = []
+    all_platforms = set(oldcs) | set(newcs)
+    for p in PLATFORM_ORDER:
+        if p not in all_platforms:
             continue
-        Label = PlatformLabel.get(Platform, Platform.capitalize())
-        if Platform not in OldCs and Platform in NewCs:
-            Parts.append(f"+{Label}")
-        elif Platform in OldCs and Platform not in NewCs:
-            Parts.append(f"-{Label}")
-        elif OldCs.get(Platform) != NewCs.get(Platform):
-            OldLabel = StatusLabel.get(OldCs[Platform], OldCs[Platform].capitalize())
-            NewLabel = StatusLabel.get(NewCs[Platform], NewCs[Platform].capitalize())
-            Parts.append(f"{Label}: {OldLabel} → {NewLabel}")
-    return "  |  ".join(Parts) if Parts else ""
+        icon  = PLATFORM_ICON.get(p, "•")
+        plabel = PLATFORM_LABEL.get(p, p.capitalize())
+        if p not in oldcs and p in newcs:
+            parts.append(f"+{icon} {plabel}")
+        elif p in oldcs and p not in newcs:
+            parts.append(f"-{icon} {plabel}")
+        elif oldcs.get(p) != newcs.get(p):
+            os_ = STATUS_LABEL.get(oldcs[p], oldcs[p].capitalize())
+            ns_ = STATUS_LABEL.get(newcs[p], newcs[p].capitalize())
+            parts.append(f"{icon} {plabel}: {os_} → {ns_}")
+    return "  |  ".join(parts) if parts else ""
 
 
-def WebhookStatus(Uid, Name, NewStatus, OldStatus, Platforms, OldCs=None, NewCs=None):
-    Color    = EmbedColor.get(NewStatus, 0x80848E)
-    Label    = StatusLabel.get(NewStatus, NewStatus.capitalize())
-    OldLabel = StatusLabel.get(OldStatus, OldStatus.capitalize()) if OldStatus else "—"
-    TimeStr  = datetime.now(timezone.utc).strftime("%H:%M UTC")
+def webhook_status(uid: str, name: str, newstatus: str, oldstatus: str | None,
+                   platforms: str, oldcs: dict | None = None, newcs: dict | None = None):
+    emoji  = STATUS_EMOJI.get(newstatus, "⚫")
+    color  = EMBED_COLOR.get(newstatus, 0x80848E)
+    label  = STATUS_LABEL.get(newstatus, newstatus.capitalize())
+    old_lb = STATUS_LABEL.get(oldstatus, oldstatus.capitalize()) if oldstatus else "—"
 
-    if OldStatus and OldStatus != NewStatus:
-        StatusLine = f"{OldLabel} → **{Label}**"
+    # overall status line — show arrow only when it actually changed
+    if oldstatus and oldstatus != newstatus:
+        desc = f"**Status:** {old_lb} → **{label}**"
     else:
-        StatusLine = f"**{Label}**"
+        desc = f"**Status:** {label}"
 
-    Inner = [
-        {"type": 10, "content": f"**{Name}**"},
-        {"type": 14, "divider": True, "spacing": 1},
-        {"type": 10, "content": StatusLine},
-    ]
+    fields = []
 
-    if OldCs is not None and NewCs is not None:
-        Diff = FormatPlatformDiff(OldCs, NewCs)
-        if Diff:
-            Inner.append({"type": 10, "content": Diff})
+    # platform diff line — what specifically changed
+    if oldcs is not None and newcs is not None:
+        diff = _fmt_platform_diff(oldcs, newcs)
+        if diff:
+            fields.append({"name": "Change", "value": diff, "inline": False})
 
-    Breakdown = FormatDeviceBreakdown(NewCs or {})
-    if Breakdown != "—":
-        Inner.append({"type": 14, "divider": True, "spacing": 1})
-        Inner.append({"type": 10, "content": Breakdown})
+    # per-device breakdown
+    breakdown = _fmt_cs_breakdown(newcs or {})
+    fields.append({"name": "Devices", "value": breakdown, "inline": True})
+    fields.append({"name": "User ID", "value": f"`{uid}`", "inline": True})
 
-    Inner.append({"type": 14, "divider": True, "spacing": 1})
-    Inner.append({"type": 10, "content": f"-# {TimeStr} · `{Uid}`"})
+    embed = {
+        "title":       f"{emoji}  {name}",
+        "description": desc,
+        "color":       color,
+        "fields":      fields,
+        "footer":      {"text": "Discord Status Logger"},
+        "timestamp":   datetime.now(timezone.utc).isoformat(),
+    }
+    _send_webhook({"embeds": [embed]})
 
-    SendWebhook({
-        "flags": 32768,
-        "components": [{"type": 17, "accent_color": Color, "components": Inner}],
-    })
+
+def webhook_profile(uid: str, name: str, field: str, oldval: str, newval: str):
+    ovs = f"`{oldval}`" if oldval else "*(empty)*"
+    nvs = f"`{newval}`" if newval else "*(empty)*"
+    embed = {
+        "title":       f"✏️  Profile update — {name}",
+        "description": f"**{friendlyfield(field)}** changed",
+        "color":       0x5865F2,
+        "fields": [
+            {"name": "Before",  "value": ovs,       "inline": True},
+            {"name": "After",   "value": nvs,        "inline": True},
+            {"name": "User ID", "value": f"`{uid}`", "inline": False},
+        ],
+        "footer":    {"text": "Discord Status Logger"},
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+    }
+    _send_webhook({"embeds": [embed]})
 
 
-def WebhookProfile(Uid, Name, Field, OldVal, NewVal):
-    OldDisplay = f"`{OldVal}`" if OldVal else "*(empty)*"
-    NewDisplay = f"`{NewVal}`" if NewVal else "*(empty)*"
-    TimeStr    = datetime.now(timezone.utc).strftime("%H:%M UTC")
+def webhook_info(msg: str):
+    _send_webhook({"content": f"ℹ️  {msg}"})
 
-    SendWebhook({
-        "flags": 32768,
-        "components": [{
-            "type": 17,
-            "accent_color": 0x5865F2,
-            "components": [
-                {"type": 10, "content": f"**{Name}**"},
-                {"type": 14, "divider": True, "spacing": 1},
-                {"type": 10, "content": f"**{FriendlyField(Field)}**\n{OldDisplay} → {NewDisplay}"},
-                {"type": 14, "divider": True, "spacing": 1},
-                {"type": 10, "content": f"-# {TimeStr} · `{Uid}`"},
+
+def _keepalive_loop():
+    while True:
+        time.sleep(KEEPALIVE_INTERVAL)
+        if not webhook_url:
+            continue
+        watching = ", ".join(targets.values()) if targets else "—"
+        now_str  = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        embed = {
+            "title":       "💓  Logger heartbeat",
+            "description": "Still connected and watching.",
+            "color":       0x2B2D31,
+            "fields": [
+                {"name": "Watching", "value": watching,                      "inline": False},
+                {"name": "Time",     "value": f"`{now_str}`",                "inline": True},
+                {"name": "Interval", "value": f"`{KEEPALIVE_INTERVAL}s`",    "inline": True},
             ],
-        }],
-    })
+            "footer":    {"text": "Discord Status Logger — keepalive"},
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        }
+        _send_webhook({"embeds": [embed]})
 
 
-def WebhookInfo(Message):
-    SendWebhook({
-        "flags": 32768,
-        "components": [{
-            "type": 17,
-            "accent_color": 0x2B2D31,
-            "components": [{"type": 10, "content": Message}],
-        }],
-    })
+def start_keepalive():
+    if not webhook_url:
+        return
+    threading.Thread(target=_keepalive_loop, daemon=True).start()
 
 
+# ── JSON LOGGING ─────────────────────────────────────────────────────────────
 
-def WriteJson(Uid, Entry):
+def writejson(uid, entry):
     os.makedirs(LOGDIR, exist_ok=True)
-    Path = os.path.join(LOGDIR, f"{Uid}.json")
-    Data = {"uid": Uid, "name": Targets.get(Uid, Uid), "history": []}
-    if os.path.exists(Path):
+    path = os.path.join(LOGDIR, f"{uid}.json")
+    data = {"uid": uid, "name": targets.get(uid, uid), "history": []}
+    if os.path.exists(path):
         try:
-            with open(Path, "r", encoding="utf-8") as File:
-                Data = json.load(File)
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
         except Exception:
             pass
-    Data["history"].append(Entry)
-    Data["lastupdated"] = Entry["time"]
-    with open(Path, "w", encoding="utf-8") as File:
-        json.dump(Data, File, indent=2)
+    data["history"].append(entry)
+    data["lastupdated"] = entry["time"]
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
 
 
-def ExtractProfile(User):
+# ── PROFILE HELPERS ───────────────────────────────────────────────────────────
+
+def extractprofile(user):
     return {
-        "globalname": User.get("global_name") or "",
-        "username":   User.get("username")    or "",
-        "bio":        User.get("bio")         or "",
-        "pronouns":   User.get("pronouns")    or "",
+        "globalname": user.get("global_name") or "",
+        "username":   user.get("username")    or "",
+        "bio":        user.get("bio")         or "",
+        "pronouns":   user.get("pronouns")    or "",
     }
 
 
-def ProfileDiff(Old, New):
-    return [(Key, Old.get(Key, ""), New.get(Key, ""))
-            for Key in ("globalname", "username", "bio", "pronouns")
-            if Old.get(Key, "") != New.get(Key, "")]
+def profilediff(old, new):
+    return [(k, old.get(k, ""), new.get(k, ""))
+            for k in ("globalname", "username", "bio", "pronouns")
+            if old.get(k, "") != new.get(k, "")]
 
 
-def DominantStatus(Blob):
-    Cs   = Blob.get("client_status") or {}
-    Best = Blob.get("status", "offline")
-    for Value in Cs.values():
-        if StatusPriority.get(Value, 0) > StatusPriority.get(Best, 0):
-            Best = Value
-    return Best
+def friendlyfield(key):
+    return {"globalname": "Name", "username": "Username",
+            "bio": "Bio", "pronouns": "Pronouns"}.get(key, key.capitalize())
 
 
-def FormatPlatforms(Cs):
-    Parts = [PlatformLabel[P] for P in PlatformOrder if P in Cs]
-    return " * ".join(Parts) if Parts else "—"
+# ── PRESENCE HELPERS ──────────────────────────────────────────────────────────
+
+def dominantstatus(blob):
+    """
+    Return the highest-priority status across all active clients.
+
+    Discord sends PRESENCE_UPDATE in two shapes:
+      A) user is on at least one device:
+           "status": "<overall>",  "client_status": {"desktop": "online", ...}
+      B) user just went fully offline:
+           "status": "offline",    "client_status": {}   ← key may be absent entirely
+
+    blob["status"] is always the ground-truth summary; we use client_status only
+    to find a higher-priority active-device status than the top-level field already
+    says (e.g. dnd on desktop while overall shows online).
+    """
+    cs   = blob.get("client_status") or {}
+    best = blob.get("status", "offline")   # authoritative fallback
+    for v in cs.values():
+        if STATUS_PRIO.get(v, 0) > STATUS_PRIO.get(best, 0):
+            best = v
+    return best
 
 
-def BuildTag(Status):
-    return {"offline": "[-]", "dnd": "[~]", "idle": "[*]"}.get(Status, "[+]")
+def fmtplatforms(cs):
+    parts = [PLATFORM_LABEL[p] for p in PLATFORM_ORDER if p in cs]
+    return " * ".join(parts) if parts else "—"
 
 
-def UpdateUser(Uid, Blob):
-    NewStatus = DominantStatus(Blob)
-    NewCs     = dict(Blob.get("client_status") or {})
-    Slot      = LastSeen.setdefault(Uid, {"status": None, "clientstatus": {}, "profile": {}})
-    OldStatus = Slot["status"]
-    OldCs     = dict(Slot["clientstatus"])
+def buildtag(status):
+    return {"offline": "[-]", "dnd": "[~]", "idle": "[*]"}.get(status, "[+]")
 
-    if NewStatus == OldStatus and NewCs == OldCs:
+
+# ── EVENT HANDLERS ────────────────────────────────────────────────────────────
+
+def updateuser(uid, blob):
+    newstatus = dominantstatus(blob)
+    # client_status key may be absent on a full offline event — treat as {}
+    newcs     = dict(blob.get("client_status") or {})
+    slot      = lastseen.setdefault(uid, {"status": None, "clientstatus": {}, "profile": {}})
+    oldstatus = slot["status"]          # None = not yet seen this session
+    oldcs     = dict(slot["clientstatus"])  # snapshot before mutation for diff
+
+    # Dedup: skip only when BOTH status string AND per-client dict are identical.
+    # An offline event arrives with newcs={} — if oldcs was also {} but status
+    # changed (e.g. idle → offline), we must NOT skip it.
+    if newstatus == oldstatus and newcs == oldcs:
         return
 
-    Slot["status"]       = NewStatus
-    Slot["clientstatus"] = NewCs
-    Tag       = BuildTag(NewStatus)
-    Platforms = FormatPlatforms(NewCs)
+    slot["status"]       = newstatus
+    slot["clientstatus"] = newcs
+    tag       = buildtag(newstatus)
+    platforms = fmtplatforms(newcs)
 
-    Log(f"{Tag}  {Targets[Uid]}: {StatusLabel.get(NewStatus, NewStatus.capitalize())}"
-        f" | {Platforms}", Tag=Tag, Status=NewStatus)
+    log(f"{tag}  {targets[uid]}: {STATUS_LABEL.get(newstatus, newstatus.capitalize())}"
+        f" | {platforms}", tag=tag, status=newstatus)
 
-    WriteJson(Uid, {
+    writejson(uid, {
         "time":         datetime.now(timezone.utc).isoformat(),
         "event":        "status",
-        "status":       NewStatus,
-        "clientstatus": NewCs,
-        "platforms":    Platforms,
+        "status":       newstatus,
+        "clientstatus": newcs,
+        "platforms":    platforms,
     })
 
-    WebhookStatus(Uid, Targets[Uid], NewStatus, OldStatus, Platforms, OldCs=OldCs, NewCs=NewCs)
+    webhook_status(uid, targets[uid], newstatus, oldstatus, platforms,
+                   oldcs=oldcs, newcs=newcs)
 
 
-def UpdateProfile(Uid, User):
-    NewProfile = ExtractProfile(User)
-    Slot       = LastSeen.setdefault(Uid, {"status": None, "clientstatus": {}, "profile": {}})
-    Changes    = ProfileDiff(Slot.get("profile", {}), NewProfile)
-    if not Changes:
+def updateprofile(uid, user):
+    newprofile = extractprofile(user)
+    slot       = lastseen.setdefault(uid, {"status": None, "clientstatus": {}, "profile": {}})
+    changes    = profilediff(slot.get("profile", {}), newprofile)
+    if not changes:
         return
 
-    Slot["profile"] = NewProfile
+    slot["profile"] = newprofile
 
-    if Targets.get(Uid) == Uid:
-        NewName = NewProfile.get("globalname") or NewProfile.get("username") or Uid
-        if NewName != Uid:
-            Targets[Uid] = NewName
-            Log(f"[i]  Auto-labelled {Uid} -> {NewName}", Tag="[i]", Status="online")
+    if targets.get(uid) == uid:
+        newname = newprofile.get("globalname") or newprofile.get("username") or uid
+        if newname != uid:
+            targets[uid] = newname
+            log(f"[i]  Auto-labelled {uid} -> {newname}", tag="[i]", status="online")
 
-    for Field, OldVal, NewVal in Changes:
-        OldDisplay = f'"{OldVal}"' if OldVal else "(empty)"
-        NewDisplay = f'"{NewVal}"' if NewVal else "(empty)"
-        Log(f"[i]  {Targets.get(Uid, Uid)}: {FriendlyField(Field)} changed"
-            f"  {OldDisplay} -> {NewDisplay}", Tag="[i]", Status="online")
-        WriteJson(Uid, {
+    for field, ov, nv in changes:
+        ovs = f'"{ov}"' if ov else "(empty)"
+        nvs = f'"{nv}"' if nv else "(empty)"
+        log(f"[i]  {targets.get(uid, uid)}: {friendlyfield(field)} changed"
+            f"  {ovs} -> {nvs}", tag="[i]", status="online")
+        writejson(uid, {
             "time":   datetime.now(timezone.utc).isoformat(),
             "event":  "profile",
-            "field":  Field,
-            "oldval": OldVal,
-            "newval": NewVal,
+            "field":  field,
+            "oldval": ov,
+            "newval": nv,
         })
-        WebhookProfile(Uid, Targets.get(Uid, Uid), Field, OldVal, NewVal)
+        webhook_profile(uid, targets.get(uid, uid), field, ov, nv)
 
 
-def HeartbeatLoop(Ws, IntervalMs, StopEvent):
-    if StopEvent.wait(timeout=IntervalMs / 1000 * random.uniform(0.0, 1.0)):
+# ── GATEWAY ───────────────────────────────────────────────────────────────────
+
+def heartbeatloop(ws, intervalms, stop_event: threading.Event):
+    """
+    Send op-1 heartbeats on the given interval.
+    Exits cleanly when stop_event is set (i.e. when the socket this thread
+    was started for closes) so stale threads don't pile up across reconnects.
+    """
+    # jitter: Discord asks for a randomised first beat
+    if stop_event.wait(timeout=intervalms / 1000 * random.uniform(0.0, 1.0)):
         return
-    while not StopEvent.is_set():
+    while not stop_event.is_set():
         try:
-            Ws.send(json.dumps({"op": 1, "d": None}))
+            ws.send(json.dumps({"op": 1, "d": None}))
         except Exception:
             break
-        if StopEvent.wait(timeout=IntervalMs / 1000):
+        if stop_event.wait(timeout=intervalms / 1000):
             break
 
 
-def BuildIdentify():
-    if MobileMode:
-        Browser   = "Discord iOS"
-        UserAgent = "Discord/245.0 (iOS; 17.4; iPhone15,2)"
-        OsName    = "iOS"
-    else:
-        Browser   = "Discord Client"
-        UserAgent = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                     "AppleWebKit/537.36 (KHTML, like Gecko) "
-                     "discord/1.0.9163 Chrome/124.0.6367.243 "
-                     "Electron/30.4.0 Safari/537.36")
-        OsName    = "Windows"
-
+def identify():
     return json.dumps({
         "op": 2,
         "d": {
-            "token": Token,
+            "token": token,
             "capabilities": 30717,
             "properties": {
-                "os":                       OsName,
-                "browser":                  Browser,
-                "device":                   "" if not MobileMode else "iPhone15,2",
+                "os":                       "Windows",
+                "browser":                  "Discord Client",
+                "device":                   "",
                 "system_locale":            "en-US",
-                "browser_user_agent":       UserAgent,
-                "browser_version":          "30.4.0" if not MobileMode else "245.0",
-                "os_version":               "10" if not MobileMode else "17.4",
+                "browser_user_agent":       (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) "
+                    "discord/1.0.9163 Chrome/124.0.6367.243 "
+                    "Electron/30.4.0 Safari/537.36"
+                ),
+                "browser_version":          "30.4.0",
+                "os_version":               "10",
                 "referrer":                 "",
                 "referring_domain":         "",
                 "referrer_current":         "",
@@ -406,340 +495,282 @@ def BuildIdentify():
                 "release_channel":          "stable",
                 "client_build_number":      350396,
                 "client_event_source":      None,
-                "design_id":               0,
+                "design_id":                0,
             },
-            "presence": {
-                "status":     "online",
-                "status":     "idle" if SelfAfk else "online",
-                "since":      SelfAfkSince,
-                "activities": [],
-                "afk":        SelfAfk,
-            },
+            "presence":     {"status": "online", "since": 0, "activities": [], "afk": False},
             "compress":     False,
             "client_state": {
-                "guild_versions":              {},
-                "highest_last_message_id":     "0",
-                "read_state_version":          0,
-                "user_guild_settings_version": -1,
-                "user_settings_version":       -1,
-                "private_channels_version":    "0",
-                "api_code_version":            0,
+                "guild_versions":               {},
+                "highest_last_message_id":      "0",
+                "read_state_version":           0,
+                "user_guild_settings_version":  -1,
+                "user_settings_version":        -1,
+                "private_channels_version":     "0",
+                "api_code_version":             0,
             },
         },
     })
 
 
-def SetAfk(Ws, Afk):
-    global SelfAfk, SelfAfkSince
-    SelfAfk      = Afk
-    SelfAfkSince = int(time.time() * 1000) if Afk else 0
+def onmessage(ws, raw):
+    global _backoff, _hb_stop
     try:
-        Ws.send(json.dumps({
-            "op": 3,
-            "d": {
-                "status":     "online",
-                "status":     "idle" if Afk else "online",
-                "since":      SelfAfkSince,
-                "activities": [],
-                "afk":        Afk,
-            },
-        }))
-    except Exception:
-        pass
-
-
-def PresenceSimulator():
-    global SelfAfk, SelfAfkSince
-    while True:
-        if not MobileMode and WsApp and WsApp.sock and WsApp.sock.connected:
-            SetAfk(WsApp, True)
-            Log("[*]  Self -> AFK", Tag="[*]", Status="idle")
-
-        AfkDuration = random.uniform(20 * 60, 60 * 60)
-        time.sleep(AfkDuration)
-
-        if not MobileMode and WsApp and WsApp.sock and WsApp.sock.connected:
-            SetAfk(WsApp, False)
-            Log("[*]  Self -> Active", Tag="[*]", Status="online")
-
-        ActiveDuration = random.uniform(5 * 60, 15 * 60)
-        time.sleep(ActiveDuration)
-
-
-def MobileSimulator():
-    global MobileMode, SelfAfk, SelfAfkSince
-    time.sleep(random.uniform(60 * 60, 120 * 60))
-    while True:
-        SelfAfk      = False
-        SelfAfkSince = 0
-        MobileMode   = True
-        Log("[*]  Self -> Mobile", Tag="[*]", Status="online")
-        if WsApp:
-            try:
-                WsApp.close()
-            except Exception:
-                pass
-
-        Duration = random.uniform(2 * 60, 10 * 60)
-        time.sleep(Duration)
-
-        MobileMode = False
-        Log("[*]  Self -> Desktop", Tag="[*]", Status="online")
-        if WsApp:
-            try:
-                WsApp.close()
-            except Exception:
-                pass
-
-        Wait = random.uniform(60 * 60, 120 * 60)
-        time.sleep(Wait)
-
-
-def OnMessage(Ws, Raw):
-    global Backoff, HeartbeatStop
-    try:
-        Msg = json.loads(Raw)
+        msg = json.loads(raw)
     except Exception:
         return
 
-    Op   = Msg.get("op")
-    Type = Msg.get("t")
-    Data = Msg.get("d") or {}
+    op   = msg.get("op")
+    t    = msg.get("t")
+    data = msg.get("d") or {}
 
-    if Op == 10:
-        Interval = Data.get("heartbeat_interval", 41250)
-        if HeartbeatStop:
-            HeartbeatStop.set()
-        HeartbeatStop = threading.Event()
-        threading.Thread(target=HeartbeatLoop, args=(Ws, Interval, HeartbeatStop), daemon=True).start()
-        Ws.send(BuildIdentify())
-        Backoff = 5
+    if op == 10:
+        interval = data.get("heartbeat_interval", 41250)
+        # kill any heartbeat thread from a previous connection on this wsapp
+        if _hb_stop:
+            _hb_stop.set()
+        _hb_stop = threading.Event()
+        threading.Thread(
+            target=heartbeatloop,
+            args=(ws, interval, _hb_stop),
+            daemon=True,
+        ).start()
+        ws.send(identify())
+        _backoff = 5
 
-    elif Op == 1:
+    elif op == 1:
+        # server-initiated heartbeat request
         try:
-            Ws.send(json.dumps({"op": 1, "d": None}))
+            ws.send(json.dumps({"op": 1, "d": None}))
         except Exception:
             pass
 
-    elif Op == 7:
-        Log("[*]  Discord requested reconnect", Tag="[*]", Status="offline")
-        if HeartbeatStop:
-            HeartbeatStop.set()
-        Ws.close()
+    elif op == 7:
+        log("[*]  Discord requested reconnect", tag="[*]", status="offline")
+        if _hb_stop:
+            _hb_stop.set()
+        ws.close()
 
-    elif Op == 9:
-        Log("[!]  Invalid session", Tag="[!]", Status="offline")
-        if not bool(Data):
+    elif op == 9:
+        log("[!]  Invalid session", tag="[!]", status="offline")
+        if not bool(data):
             time.sleep(5)
-            Ws.send(BuildIdentify())
+            ws.send(identify())
         else:
-            if HeartbeatStop:
-                HeartbeatStop.set()
-            Ws.close()
+            if _hb_stop:
+                _hb_stop.set()
+            ws.close()
 
-    elif Op == 0:
-        if Type == "READY":
-            MsgText = "Connected — waiting for presences..."
-            Log(f"[*]  {MsgText}", Tag="[*]", Status="online")
-            WebhookInfo(MsgText)
+    elif op == 0:
+        if t == "READY":
+            msg_text = "Connected — waiting for presences..."
+            log(f"[*]  {msg_text}", tag="[*]", status="online")
+            webhook_info(msg_text)
 
-        elif Type == "READY_SUPPLEMENTAL":
-            SeenNow = set()
-            Merged  = Data.get("merged_presences") or {}
+        elif t == "READY_SUPPLEMENTAL":
+            # Track which targets we actually received a presence for.
+            # lastseen slots are initialised with status=None so we can
+            # distinguish "pre-populated sentinel" from "actually seen".
+            seen_now: set[str] = set()
 
-            for Blob in Merged.get("friends", []):
-                Uid = Blob.get("user_id", "")
-                if Uid in Targets:
-                    UpdateUser(Uid, Blob)
-                    SeenNow.add(Uid)
-                    UserData = Blob.get("user") or {}
-                    if UserData:
-                        UpdateProfile(Uid, UserData)
+            mp = data.get("merged_presences") or {}
 
-            for GuildList in Merged.get("guilds", []):
-                for Blob in GuildList:
-                    Uid = Blob.get("user_id", "")
-                    if Uid in Targets and Uid not in SeenNow:
-                        UpdateUser(Uid, Blob)
-                        SeenNow.add(Uid)
+            # Friends list — primary source for DM-only friends
+            for blob in mp.get("friends", []):
+                uid = blob.get("user_id", "")
+                if uid in targets:
+                    updateuser(uid, blob)
+                    seen_now.add(uid)
+                    u = blob.get("user") or {}
+                    if u:
+                        updateprofile(uid, u)
 
-            for Uid, Name in Targets.items():
-                if Uid not in SeenNow:
-                    Warn = f"{Name} not visible (not a friend or not sharing status)"
-                    Log(f"[!]  {Warn}", Tag="[!]", Status="offline")
-                    WebhookInfo(Warn)
+            # Guild members — catch targets who share a server but aren't friends
+            for glist in mp.get("guilds", []):
+                for blob in glist:
+                    uid = blob.get("user_id", "")
+                    if uid in targets and uid not in seen_now:
+                        updateuser(uid, blob)
+                        seen_now.add(uid)
 
-        elif Type == "PRESENCE_UPDATE":
-            Uid = Data.get("user", {}).get("id", "")
-            if Uid in Targets:
-                UpdateUser(Uid, Data)
-                UserData = Data.get("user") or {}
-                if UserData:
-                    UpdateProfile(Uid, UserData)
+            # Warn for targets we got nothing for at all
+            for uid, name in targets.items():
+                if uid not in seen_now:
+                    warn = f"{name} not visible (not a friend or not sharing status)"
+                    log(f"[!]  {warn}", tag="[!]", status="offline")
+                    webhook_info(f"⚠️  {warn}")
 
-        elif Type == "USER_UPDATE":
-            Uid = Data.get("id", "")
-            if Uid in Targets:
-                UpdateProfile(Uid, Data)
+        elif t == "PRESENCE_UPDATE":
+            uid = data.get("user", {}).get("id", "")
+            if uid in targets:
+                updateuser(uid, data)
+                u = data.get("user") or {}
+                if u:
+                    updateprofile(uid, u)
 
-        elif Type == "RELATIONSHIP_UPDATE":
-            UserData = Data.get("user") or {}
-            Uid      = UserData.get("id", "")
-            if Uid in Targets and UserData:
-                UpdateProfile(Uid, UserData)
+        elif t == "USER_UPDATE":
+            uid = data.get("id", "")
+            if uid in targets:
+                updateprofile(uid, data)
 
-
-def OnError(Ws, Err):
-    Log(f"[!]  WS error: {Err}", Tag="[!]", Status="offline")
-
-
-def OnClose(Ws, Code, Reason):
-    global HeartbeatStop
-    if HeartbeatStop:
-        HeartbeatStop.set()
-    MsgText = f"WS closed  code={Code}"
-    Log(f"[!]  {MsgText}", Tag="[!]", Status="offline")
-    WebhookInfo(MsgText)
+        elif t == "RELATIONSHIP_UPDATE":
+            u   = data.get("user") or {}
+            uid = u.get("id", "")
+            if uid in targets and u:
+                updateprofile(uid, u)
 
 
-def OnOpen(Ws):
-    Log("[*]  Socket open", Tag="[*]", Status="online")
+def onerror(ws, err):
+    log(f"[!]  WS error: {err}", tag="[!]", status="offline")
 
 
-def PrintHeader():
-    ClearScreen()
-    SafePrint(f"{Yellow()}Discord Status Logger{Reset()}\n")
-    SafePrint(f"{Grey()}Token  :{Reset()} {Grey()}{BlurToken(Token)}{Reset()}")
-    WebhookDisplay = WebhookUrl if WebhookUrl else f"{Grey()}(disabled){Reset()}"
-    SafePrint(f"{Grey()}Webhook:{Reset()} {Grey()}{WebhookDisplay}{Reset()}\n")
-    SafePrint(f"{Green()}Watching:{Reset()}")
-    for Uid, Name in Targets.items():
-        SafePrint(f"  {Green()}+{Reset()}  {Name}  {Grey()}({Uid}){Reset()}",
-                  f"  +  {Name}  ({Uid})")
+def onclose(ws, code, reason):
+    global _hb_stop
+    if _hb_stop:
+        _hb_stop.set()
+    msg_text = f"WS closed  code={code}"
+    log(f"[!]  {msg_text}", tag="[!]", status="offline")
+    webhook_info(f"🔌  {msg_text}")
+
+
+def onopen(ws):
+    log("[*]  Socket open", tag="[*]", status="online")
+
+
+# ── UI ────────────────────────────────────────────────────────────────────────
+
+def printheader():
+    clear()
+    safeprint(f"{yellow()}Discord Status Logger{reset()}\n")
+    safeprint(f"{grey()}Token  :{reset()} {grey()}{blurtoken(token)}{reset()}")
+    wh_disp = webhook_url if webhook_url else f"{grey()}(disabled){reset()}"
+    safeprint(f"{grey()}Webhook:{reset()} {grey()}{wh_disp}{reset()}\n")
+    safeprint(f"{green()}Watching:{reset()}")
+    for uid, name in targets.items():
+        safeprint(f"  {green()}+{reset()}  {name}  {grey()}({uid}){reset()}",
+                  f"  +  {name}  ({uid})")
     print()
 
 
-def Setup():
-    global Token, WebhookUrl
+def setup():
+    global token, webhook_url
 
-    EnvToken   = os.environ.get("DISCORD_TOKEN", "").strip()
-    EnvWebhook = os.environ.get("WEBHOOK_URL", "").strip()
-    EnvTargets = os.environ.get("TARGETS", "").strip()
+    # ── Headless mode: read config from env vars (Railway / Docker / etc.) ──
+    env_token   = os.environ.get("DISCORD_TOKEN", "").strip()
+    env_webhook = os.environ.get("WEBHOOK_URL", "").strip()
+    env_targets = os.environ.get("TARGETS", "").strip()
 
-    if EnvToken:
-        Token      = EnvToken
-        WebhookUrl = EnvWebhook
+    if env_token:
+        token       = env_token
+        webhook_url = env_webhook
 
-        if not EnvTargets:
+        # TARGETS format: "uid1:Name1,uid2:Name2,uid3"
+        if not env_targets:
             print("DISCORD_TOKEN set but TARGETS is empty. Exiting.")
             sys.exit(1)
-        for Entry in EnvTargets.split(","):
-            Entry = Entry.strip()
-            if not Entry:
+        for entry in env_targets.split(","):
+            entry = entry.strip()
+            if not entry:
                 continue
-            if ":" in Entry:
-                Uid, Name = Entry.split(":", 1)
+            if ":" in entry:
+                uid, name = entry.split(":", 1)
             else:
-                Uid, Name = Entry, Entry
-            Uid  = Uid.strip()
-            Name = Name.strip()
-            Targets[Uid]  = Name
-            LastSeen[Uid] = {"status": None, "clientstatus": {}, "profile": {}}
-            SafePrint(f"  {Green()}+{Reset()}  {Name}  {Grey()}({Uid}){Reset()}",
-                      f"  +  {Name}  ({Uid})")
-        if not Targets:
+                uid, name = entry, entry
+            uid  = uid.strip()
+            name = name.strip()
+            targets[uid]  = name
+            lastseen[uid] = {"status": None, "clientstatus": {}, "profile": {}}
+            safeprint(f"  {green()}+{reset()}  {name}  {grey()}({uid}){reset()}",
+                      f"  +  {name}  ({uid})")
+        if not targets:
             print("No valid targets parsed from TARGETS env. Exiting.")
             sys.exit(1)
         return
 
-    ClearScreen()
-    SafePrint(f"{Yellow()}Discord Status Logger{Reset()}\n")
+    # ── Interactive mode: original terminal prompts ──
+    clear()
+    safeprint(f"{yellow()}Discord Status Logger{reset()}\n")
 
-    sys.stdout.write(f"{Grey()}Token  :{Reset()} ")
+    sys.stdout.write(f"{grey()}Token  :{reset()} ")
     sys.stdout.flush()
-    Token = input().strip()
-    if not Token:
+    token = input().strip()
+    if not token:
         print("No token. Exiting.")
         sys.exit(1)
 
-    sys.stdout.write(f"{Grey()}Webhook:{Reset()} {Grey()}(leave blank to disable){Reset()} ")
+    sys.stdout.write(f"{grey()}Webhook:{reset()} {grey()}(leave blank to disable){reset()} ")
     sys.stdout.flush()
-    WebhookUrl = input().strip()
+    webhook_url = input().strip()
 
-    ClearScreen()
-    SafePrint(f"{Yellow()}Discord Status Logger{Reset()}\n")
-    SafePrint(f"{Grey()}Token  :{Reset()} {Grey()}{BlurToken(Token)}{Reset()}")
-    WebhookDisplay = WebhookUrl if WebhookUrl else f"{Grey()}(disabled){Reset()}"
-    SafePrint(f"{Grey()}Webhook:{Reset()} {Grey()}{WebhookDisplay}{Reset()}\n")
+    clear()
+    safeprint(f"{yellow()}Discord Status Logger{reset()}\n")
+    safeprint(f"{grey()}Token  :{reset()} {grey()}{blurtoken(token)}{reset()}")
+    wh_disp = webhook_url if webhook_url else f"{grey()}(disabled){reset()}"
+    safeprint(f"{grey()}Webhook:{reset()} {grey()}{wh_disp}{reset()}\n")
 
-    SafePrint(f"\n{Yellow()}Add targets to watch{Reset()}")
-    SafePrint(f"{Grey()}Enter one per line:  <user_id> <display_name>{Reset()}")
-    SafePrint(f"{Grey()}Empty line when done.{Reset()}\n")
+    safeprint(f"\n{yellow()}Add targets to watch{reset()}")
+    safeprint(f"{grey()}Enter one per line:  <user_id> <display_name>{reset()}")
+    safeprint(f"{grey()}Empty line when done.{reset()}\n")
 
     while True:
         try:
-            sys.stdout.write(f"{Grey()}>{Reset()} ")
+            sys.stdout.write(f"{grey()}>{reset()} ")
             sys.stdout.flush()
-            Line = input().strip()
+            line = input().strip()
         except EOFError:
             break
-        if not Line:
+        if not line:
             break
-        Parts = Line.split(None, 1)
-        Uid   = Parts[0]
-        Name  = Parts[1] if len(Parts) > 1 else Uid
-        Targets[Uid]  = Name
-        LastSeen[Uid] = {"status": None, "clientstatus": {}, "profile": {}}
-        SafePrint(f"  {Green()}+{Reset()}  {Name}  {Grey()}({Uid}){Reset()}",
-                  f"  +  {Name}  ({Uid})")
+        parts = line.split(None, 1)
+        uid   = parts[0]
+        name  = parts[1] if len(parts) > 1 else uid
+        targets[uid]  = name
+        lastseen[uid] = {"status": None, "clientstatus": {}, "profile": {}}
+        safeprint(f"  {green()}+{reset()}  {name}  {grey()}({uid}){reset()}",
+                  f"  +  {name}  ({uid})")
 
-    if not Targets:
-        SafePrint(f"{Red()}Nothing added. Exiting.{Reset()}")
+    if not targets:
+        safeprint(f"{red()}Nothing added. Exiting.{reset()}")
         sys.exit(1)
-    ClearScreen()
+    clear()
 
 
-def Shutdown(Sig, Frame):
-    global HeartbeatStop
-    Log("[*]  Shutting down", Tag="[*]", Status="offline")
-    WebhookInfo("Logger shutting down.")
-    if HeartbeatStop:
-        HeartbeatStop.set()
-    if WsApp:
-        WsApp.close()
+# ── ENTRY POINT ───────────────────────────────────────────────────────────────
+
+def shutdown(sig, frame):
+    global _hb_stop
+    log("[*]  Shutting down", tag="[*]", status="offline")
+    webhook_info("🛑  Logger shutting down.")
+    if _hb_stop:
+        _hb_stop.set()
+    if wsapp:
+        wsapp.close()
     sys.exit(0)
 
 
-def Main():
-    global WsApp, Backoff
-
-    Setup()
-    signal.signal(signal.SIGINT, Shutdown)
-    signal.signal(signal.SIGTERM, Shutdown)
-    PrintHeader()
-
-    Log(f"[*]  Watching: {', '.join(Targets.values())}", Tag="[*]", Status="online")
-
-    if WebhookUrl:
-        WebhookInfo(f"Logger started — watching: {', '.join(Targets.values())}")
-
-    threading.Thread(target=PresenceSimulator, daemon=True).start()
-    threading.Thread(target=MobileSimulator, daemon=True).start()
-
+def main():
+    global wsapp, _backoff
+    setup()
+    signal.signal(signal.SIGINT,  shutdown)
+    signal.signal(signal.SIGTERM, shutdown)
+    printheader()
+    log(f"[*]  Watching: {', '.join(targets.values())}", tag="[*]", status="online")
+    if webhook_url:
+        webhook_info(f"👀  Logger started — watching: {', '.join(targets.values())}")
+        start_keepalive()
     while True:
-        WsApp = websocket.WebSocketApp(
+        wsapp = websocket.WebSocketApp(
             GATEWAY,
-            on_open=OnOpen,
-            on_message=OnMessage,
-            on_error=OnError,
-            on_close=OnClose,
+            on_open=onopen,
+            on_message=onmessage,
+            on_error=onerror,
+            on_close=onclose,
         )
-        WsApp.run_forever(ping_interval=0)
-        Delay   = min(Backoff, 60) * random.uniform(0.8, 1.2)
-        Backoff = min(Backoff * 2, 60)
-        Log(f"[*]  Reconnecting in {Delay:.1f}s...", Tag="[*]", Status="offline")
-        time.sleep(Delay)
+        wsapp.run_forever(ping_interval=0)
+        delay    = min(_backoff, 60) * random.uniform(0.8, 1.2)
+        _backoff = min(_backoff * 2, 60)
+        log(f"[*]  Reconnecting in {delay:.1f}s...", tag="[*]", status="offline")
+        time.sleep(delay)
 
 
 if __name__ == "__main__":
-    Main()
+    main()
