@@ -197,28 +197,24 @@ def WebhookStatus(Uid, Name, NewStatus, OldStatus, Platforms, OldCs=None, NewCs=
     else:
         StatusLine = f"**{Label}**"
 
-    Inner = [
-        {"type": 10, "content": f"**{Name}**"},
-        {"type": 14, "divider": True, "spacing": 1},
-        {"type": 10, "content": StatusLine},
-    ]
+    Fields = [{"name": "Status", "value": StatusLine, "inline": True}]
 
     if OldCs is not None and NewCs is not None:
         Diff = FormatPlatformDiff(OldCs, NewCs)
         if Diff:
-            Inner.append({"type": 10, "content": Diff})
+            Fields.append({"name": "Change", "value": Diff, "inline": False})
 
     Breakdown = FormatDeviceBreakdown(NewCs or {})
     if Breakdown != "—":
-        Inner.append({"type": 14, "divider": True, "spacing": 1})
-        Inner.append({"type": 10, "content": Breakdown})
-
-    Inner.append({"type": 14, "divider": True, "spacing": 1})
-    Inner.append({"type": 10, "content": f"-# {TimeStr} · `{Uid}`"})
+        Fields.append({"name": "Devices", "value": Breakdown, "inline": False})
 
     SendWebhook({
-        "flags": 32768,
-        "components": [{"type": 17, "accent_color": Color, "components": Inner}],
+        "embeds": [{
+            "title": Name,
+            "color": Color,
+            "fields": Fields,
+            "footer": {"text": f"{TimeStr} \u00b7 {Uid}"},
+        }],
     })
 
 
@@ -228,28 +224,20 @@ def WebhookProfile(Uid, Name, Field, OldVal, NewVal):
     TimeStr    = datetime.now(timezone.utc).strftime("%H:%M UTC")
 
     SendWebhook({
-        "flags": 32768,
-        "components": [{
-            "type": 17,
-            "accent_color": 0x5865F2,
-            "components": [
-                {"type": 10, "content": f"**{Name}**"},
-                {"type": 14, "divider": True, "spacing": 1},
-                {"type": 10, "content": f"**{FriendlyField(Field)}**\n{OldDisplay} → {NewDisplay}"},
-                {"type": 14, "divider": True, "spacing": 1},
-                {"type": 10, "content": f"-# {TimeStr} · `{Uid}`"},
-            ],
+        "embeds": [{
+            "title": Name,
+            "color": 0x5865F2,
+            "fields": [{"name": FriendlyField(Field), "value": f"{OldDisplay} → {NewDisplay}", "inline": False}],
+            "footer": {"text": f"{TimeStr} \u00b7 {Uid}"},
         }],
     })
 
 
 def WebhookInfo(Message):
     SendWebhook({
-        "flags": 32768,
-        "components": [{
-            "type": 17,
-            "accent_color": 0x2B2D31,
-            "components": [{"type": 10, "content": Message}],
+        "embeds": [{
+            "description": Message,
+            "color": 0x2B2D31,
         }],
     })
 
@@ -743,6 +731,5 @@ def Main():
 
 if __name__ == "__main__":
     Main()
-
 
 
